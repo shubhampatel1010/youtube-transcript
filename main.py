@@ -1,5 +1,6 @@
 from fastapi import FastAPI, HTTPException
 import re
+import requests
 
 from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api._errors import (
@@ -14,28 +15,44 @@ app = FastAPI(
     version="1.0"
 )
 
+# ─────────────────────────────
+# PROXY LIST (fallback system)
+# ─────────────────────────────
 
-# ─── HELPERS ─────────────────────────────────────────
+PROXIES = [
+    None,  # first try without proxy
+    {"http": "http://38.54.71.67:80", "https": "http://38.54.71.67:80"},
+    {"http": "http://51.158.68.68:8811", "https": "http://51.158.68.68:8811"},
+    {"http": "http://103.152.112.145:80", "https": "http://103.152.112.145:80"},
+]
+
+# ─────────────────────────────
+# EXTRACT VIDEO ID
+# ─────────────────────────────
 
 def extract_video_id(url_or_id: str) -> str:
 
-    if re.match(r'^[A-Za-z0-9_-]{11}$', url_or_id.strip()):
-        return url_or_id.strip()
+    url_or_id = url_or_id.strip()
 
-    match = re.search(r'youtu\.be/([A-Za-z0-9_-]{11})', url_or_id)
-    if match:
-        return match.group(1)
+    if re.match(r'^[A-Za-z0-9_-]{11}$', url_or_id):
+        return url_or_id
 
-    match = re.search(r'[?&]v=([A-Za-z0-9_-]{11})', url_or_id)
-    if match:
-        return match.group(1)
+    patterns = [
+        r'youtu\.be/([A-Za-z0-9_-]{11})',
+        r'[?&]v=([A-Za-z0-9_-]{11})',
+        r'/shorts/([A-Za-z0-9_-]{11})'
+    ]
 
-    match = re.search(r'/shorts/([A-Za-z0-9_-]{11})', url_or_id)
-    if match:
-        return match.group(1)
+    for pattern in patterns:
+        match = re.search(pattern, url_or_id)
+        if match:
+            return match.group(1)
 
     raise ValueError("Invalid YouTube URL or ID")
 
+# ─────────────────────────────
+# GET TRANSCRIPT WITH PROXY
+# ─────────────────────────────
 
 def get_transcript(video_id: str):
 
@@ -50,58 +67,82 @@ def get_transcript(video_id: str):
         "error": None
     }
 
-    try:
-
-        api = YouTubeTranscriptApi()
+    for proxy in PROXIES:
 
         try:
-            transcript_list = api.fetch(video_id, languages=["en"])
-            result["language"] = "en"
 
-        except Exception:
+            session = requests.Session()
 
-            transcripts = api.list(video_id)
+            if proxy:
+                session.proxies.update(proxy)
+
+            api = YouTubeTranscriptApi(http_client=session)
 
             try:
-                t = transcripts.find_generated_transcript(["en"])
+                transcript_list = api.fetch(video_id, languages=["en"])
+                language = "en"
+
             except Exception:
-                t = next(iter(transcripts))
 
-            transcript_list = t.fetch()
-            result["language"] = t.language_code
+                transcripts = api.list(video_id)
 
-        full_text = " ".join(
-            seg.text.replace("\n", " ").strip()
-            for seg in transcript_list
-            if seg.text.strip()
-        )
+                try:
+                    t = transcripts.find_generated_transcript(["en"])
+                except Exception:
+                    t = next(iter(transcripts))
 
-        result["success"] = True
-        result["transcript"] = full_text
-        result["segment_count"] = len(transcript_list)
-        result["word_count"] = len(full_text.split())
+                transcript_list = t.fetch()
+                language = t.language_code
 
-    except TranscriptsDisabled:
-        result["error"] = "Transcripts disabled"
+            full_text = " ".join(
+                seg.text.replace("\n", " ").strip()
+                for seg in transcript_list
+                if seg.text.strip()
+            )
 
-    except VideoUnavailable:
-        result["error"] = "Video unavailable"
+            result["success"] = True
+            result["transcript"] = full_text
+            result["language"] = language
+            result["segment_count"] = len(transcript_list)
+            result["word_count"] = len(full_text.split())
 
-    except NoTranscriptFound:
-        result["error"] = "No transcript found"
+            return result
 
-    except Exception as e:
-        result["error"] = str(e)
+        except TranscriptsDisabled:
+            result["error"] = "Transcripts disabled"
+            return result
+
+        except VideoUnavailable:
+            result["error"] = "Video unavailable"
+            return result
+
+        except NoTranscriptFound:
+            result["error"] = "No transcript found"
+            return result
+
+        except Exception as e:
+            result["error"] = str(e)
+            continue
 
     return result
 
+# ─────────────────────────────
+# HEALTH CHECK
+# ─────────────────────────────
 
-# ─── API ENDPOINT ────────────────────────────────────
+@app.get("/")
+def home():
+    return {"status": "API Running"}
+
+# ─────────────────────────────
+# TRANSCRIPT API
+# ─────────────────────────────
 
 @app.get("/transcript")
 def transcript(video: str):
 
     try:
+
         video_id = extract_video_id(video)
 
         result = get_transcript(video_id)
